@@ -418,6 +418,8 @@ fn run_search_docs(args: SearchDocsArgs) -> Result<()> {
         .take(top_k)
         .map(map_output_result)
         .collect::<Result<Vec<_>>>()?;
+    let high_signal_phrases = extract_high_signal_phrases(&query);
+    prioritize_high_signal_results(&mut results, &high_signal_phrases);
     let (answer_confidence, advisory) =
         evaluate_answer_quality(&query, doc_version.as_deref(), &results);
     let confidence_level = parse_confidence_level(&answer_confidence);
@@ -1565,6 +1567,55 @@ fn result_matches_high_signal_phrase(
         .any(|phrase| haystack.contains(phrase))
 }
 
+fn result_high_signal_score(
+    result: &SearchResultOutput,
+    high_signal_phrases: &[String],
+) -> usize {
+    if high_signal_phrases.is_empty() {
+        return 0;
+    }
+
+    let title = result
+        .source_title
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    let path = result
+        .source_md
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    let content = result.content.as_deref().unwrap_or_default().to_lowercase();
+
+    high_signal_phrases
+        .iter()
+        .map(|phrase| {
+            if title.contains(phrase) || path.contains(phrase) {
+                3
+            } else if content.contains(phrase) {
+                1
+            } else {
+                0
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn prioritize_high_signal_results(
+    results: &mut [SearchResultOutput],
+    high_signal_phrases: &[String],
+) {
+    if high_signal_phrases.is_empty() || results.len() < 2 {
+        return;
+    }
+
+    results.sort_by_key(|result| std::cmp::Reverse(result_high_signal_score(
+        result,
+        high_signal_phrases,
+    )));
+}
+
 fn extract_canonical_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -2136,6 +2187,65 @@ mod tests {
         let (confidence, advisory) = evaluate_answer_quality(query, Some("5.2.0"), &results);
         assert_eq!(confidence, "medium");
         assert!(advisory.is_none());
+    }
+
+    #[test]
+    fn exact_identifier_matches_are_prioritized_in_results() {
+        let mut results = vec![
+            SearchResultOutput {
+                id: "camera-doc".to_string(),
+                score: 0.95,
+                retrieval_score: 0.95,
+                rerank_score: None,
+                retrieval_rank: 1,
+                dense_rank: Some(1),
+                bm25_rank: None,
+                rrf_score: None,
+                rerank_rank: None,
+                source_title: Some("deviceId : string".to_string()),
+                source_md: Some(
+                    "5.2.0/software_development__reference__qtvideochat__camera.md".to_string(),
+                ),
+                source_url: Some("https://example.invalid/camera".to_string()),
+                source_url_with_anchor: Some("https://example.invalid/camera".to_string()),
+                heading_path: None,
+                section_anchor: None,
+                content: Some("deviceId method".to_string()),
+                version_bucket: Some("5.2.0".to_string()),
+            },
+            SearchResultOutput {
+                id: "iudid-doc".to_string(),
+                score: 0.72,
+                retrieval_score: 0.72,
+                rerank_score: None,
+                retrieval_rank: 2,
+                dense_rank: Some(2),
+                bm25_rank: None,
+                rrf_score: None,
+                rerank_rank: None,
+                source_title: Some("D-Bus interface org.instance_unique_device_id".to_string()),
+                source_md: Some(
+                    "5.2.0/software_development__reference__iudid.md".to_string(),
+                ),
+                source_url: Some("https://example.invalid/iudid".to_string()),
+                source_url_with_anchor: Some("https://example.invalid/iudid".to_string()),
+                heading_path: None,
+                section_anchor: None,
+                content: Some(
+                    "Service org.instance_unique_device_id object /org/instance_unique_device_id"
+                        .to_string(),
+                ),
+                version_bucket: Some("5.2.0".to_string()),
+            },
+        ];
+
+        let phrases = extract_high_signal_phrases("org.instance_unique_device_id");
+        prioritize_high_signal_results(&mut results, &phrases);
+
+        assert_eq!(
+            results[0].source_title.as_deref(),
+            Some("D-Bus interface org.instance_unique_device_id")
+        );
     }
 
     #[test]
