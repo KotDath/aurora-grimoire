@@ -120,8 +120,6 @@ struct SearchDocsToolInput {
     knowledge_threshold: Option<String>,
     #[schemars(description = "Enable rerank stage")]
     rerank: Option<bool>,
-    #[schemars(description = "Include full content in each result")]
-    with_content: Option<bool>,
     #[schemars(
         description = "Return compact LLM context segments (full cleaned content + sources)"
     )]
@@ -175,9 +173,6 @@ impl SearchDocsMcpServer {
             if !threshold.is_empty() {
                 cmd.arg("--knowledge-threshold").arg(threshold);
             }
-        }
-        if input.with_content.unwrap_or(false) {
-            cmd.arg("--with-content");
         }
         if input.with_context.unwrap_or(false) {
             cmd.arg("--with-context");

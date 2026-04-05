@@ -48,10 +48,6 @@ pub struct SearchDocsArgs {
     #[arg(long, default_value_t = false)]
     pub json: bool,
 
-    /// Include full chunk text in results
-    #[arg(long, default_value_t = false)]
-    pub with_content: bool,
-
     /// Return compact LLM-friendly context segments (full cleaned content + sources)
     #[arg(long, default_value_t = false)]
     pub with_context: bool,
@@ -420,7 +416,7 @@ fn run_search_docs(args: SearchDocsArgs) -> Result<()> {
     let mut results = candidates
         .into_iter()
         .take(top_k)
-        .map(|candidate| map_output_result(candidate, args.with_content || args.with_context))
+        .map(map_output_result)
         .collect::<Result<Vec<_>>>()?;
     let (answer_confidence, advisory) =
         evaluate_answer_quality(&query, doc_version.as_deref(), &results);
@@ -824,7 +820,7 @@ struct QdrantPoint {
     payload: Value,
 }
 
-fn map_output_result(candidate: SearchCandidate, with_content: bool) -> Result<SearchResultOutput> {
+fn map_output_result(candidate: SearchCandidate) -> Result<SearchResultOutput> {
     let payload = candidate
         .payload
         .as_object()
@@ -837,10 +833,8 @@ fn map_output_result(candidate: SearchCandidate, with_content: bool) -> Result<S
 
     let content_value = if content.is_empty() {
         None
-    } else if with_content {
-        Some(content)
     } else {
-        Some(shorten(&content, 280))
+        Some(content)
     };
 
     let heading_path = payload
@@ -1921,18 +1915,6 @@ fn json_value_to_string(value: &Value) -> String {
     value.to_string()
 }
 
-fn shorten(text: &str, max_chars: usize) -> String {
-    if max_chars <= 3 {
-        return text.to_string();
-    }
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(max_chars - 3).collect();
-    format!("{head}...")
-}
-
 fn normalize_content_for_context(text: &str) -> String {
     // Keep full semantics, but remove markdown noise and extra spacing for LLM context.
     let mut out_lines: Vec<String> = Vec::new();
@@ -2039,6 +2021,20 @@ mod tests {
             heading_path: Some(vec!["D-Bus интерфейс ru.omp.deviceinfo.Features".to_string()]),
             content: Some(content.to_string()),
         }
+    }
+
+    #[test]
+    fn map_output_result_returns_full_cleaned_content_by_default() {
+        let result = map_output_result(candidate(
+            "r1",
+            0.9,
+            "`application_id`\n: Unique app id\n\n`project_id`\n: Project id",
+        ))
+        .expect("result should map");
+        assert_eq!(
+            result.content.as_deref(),
+            Some("application_id — Unique app id\n\nproject_id — Project id")
+        );
     }
 
     #[test]
