@@ -174,12 +174,19 @@ struct SearchResponseOutput {
 
 #[derive(Debug, Serialize)]
 struct ContextSegmentOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
     source_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     source_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     source_url_with_anchor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     section_anchor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     source_md: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     version_bucket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     heading_path: Option<Vec<String>>,
     content: String,
 }
@@ -899,13 +906,16 @@ fn build_context_response(response: &SearchResponseOutput) -> SearchContextRespo
             }
             Some(ContextSegmentOutput {
                 source_title: result.source_title.clone(),
-                source_url: result.source_url.clone(),
-                source_url_with_anchor: result.source_url_with_anchor.clone(),
-                section_anchor: result.section_anchor.clone(),
-                source_md: result.source_md.clone(),
+                source_url: result
+                    .source_url_with_anchor
+                    .clone()
+                    .or_else(|| result.source_url.clone()),
+                source_url_with_anchor: None,
+                section_anchor: None,
+                source_md: None,
                 version_bucket: result.version_bucket.clone(),
-                heading_path: result.heading_path.clone(),
-                content: content.to_string(),
+                heading_path: None,
+                content: truncate_context_content(content, 900),
             })
         })
         .collect::<Vec<_>>();
@@ -918,6 +928,16 @@ fn build_context_response(response: &SearchResponseOutput) -> SearchContextRespo
         no_knowledge_message: response.no_knowledge_message.clone(),
         contexts,
     }
+}
+
+fn truncate_context_content(content: &str, max_chars: usize) -> String {
+    if content.chars().count() <= max_chars {
+        return content.to_string();
+    }
+
+    let truncated = content.chars().take(max_chars).collect::<String>();
+    let trimmed = truncated.trim_end();
+    format!("{trimmed}...")
 }
 
 fn rerank_candidates(
@@ -2246,6 +2266,70 @@ mod tests {
             results[0].source_title.as_deref(),
             Some("D-Bus interface org.instance_unique_device_id")
         );
+    }
+
+    #[test]
+    fn context_response_prefers_single_source_url_and_truncates_content() {
+        let response = SearchResponseOutput {
+            query: "q".to_string(),
+            retrieval_query: "q".to_string(),
+            collection: "aurora-docs".to_string(),
+            retrieval_mode: RetrievalMode::Hybrid,
+            fusion_method: Some("rrf".to_string()),
+            top_k: 3,
+            top_n: 10,
+            bm25_top_n: 20,
+            rrf_k: 60,
+            dense_weight: 1.0,
+            bm25_weight: 1.0,
+            score_threshold: 0.0,
+            doc_version: Some("5.2.0".to_string()),
+            bm25_applied: true,
+            answer_confidence: "medium".to_string(),
+            advisory: None,
+            knowledge_threshold: ConfidenceLevel::Medium,
+            no_knowledge: false,
+            no_knowledge_message: None,
+            rerank_enabled: false,
+            rerank_applied: false,
+            rerank_model: None,
+            retrieval_latency_ms: 1,
+            dense_latency_ms: Some(1),
+            bm25_latency_ms: Some(1),
+            rerank_latency_ms: None,
+            results: vec![SearchResultOutput {
+                id: "x".to_string(),
+                score: 1.0,
+                retrieval_score: 1.0,
+                rerank_score: None,
+                retrieval_rank: 1,
+                dense_rank: Some(1),
+                bm25_rank: Some(1),
+                rrf_score: Some(1.0),
+                rerank_rank: None,
+                version_bucket: Some("5.2.0".to_string()),
+                source_title: Some("Title".to_string()),
+                source_url: Some("https://example.invalid/base".to_string()),
+                source_url_with_anchor: Some("https://example.invalid/base#anchor".to_string()),
+                section_anchor: Some("anchor".to_string()),
+                source_md: Some("5.2.0/doc.md".to_string()),
+                heading_path: Some(vec!["H1".to_string(), "H2".to_string()]),
+                content: Some("x".repeat(950)),
+            }],
+        };
+
+        let context = build_context_response(&response);
+        assert_eq!(context.contexts.len(), 1);
+        assert_eq!(
+            context.contexts[0].source_url.as_deref(),
+            Some("https://example.invalid/base#anchor")
+        );
+        assert!(context.contexts[0].source_url_with_anchor.is_none());
+        assert!(context.contexts[0].section_anchor.is_none());
+        assert!(context.contexts[0].source_md.is_none());
+        assert!(context.contexts[0].heading_path.is_none());
+        assert!(context.contexts[0].content.ends_with("..."));
+        assert!(context.contexts[0].content.chars().count() <= 903);
     }
 
     #[test]
