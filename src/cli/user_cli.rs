@@ -1330,6 +1330,7 @@ fn evaluate_answer_quality(
     }
 
     let profile = build_query_profile(raw_query);
+    let high_signal_phrases = extract_high_signal_phrases(raw_query);
     if profile.tokens.is_empty() {
         return ("medium".to_string(), None);
     }
@@ -1337,12 +1338,18 @@ fn evaluate_answer_quality(
     let mut max_coverage = 0.0f32;
     let mut action_supported = profile.required_action.is_none();
     let mut actionable_count = 0usize;
+    let mut matched_high_signal_phrase = false;
 
     for result in results.iter().take(5) {
         let rtokens = extract_canonical_tokens(&result_token_haystack(result));
         let coverage = token_coverage(&profile.tokens, &rtokens);
         if coverage > max_coverage {
             max_coverage = coverage;
+        }
+        if !matched_high_signal_phrase
+            && result_matches_high_signal_phrase(result, &high_signal_phrases)
+        {
+            matched_high_signal_phrase = true;
         }
         if is_actionable_result_source(result) {
             actionable_count += 1;
@@ -1365,6 +1372,13 @@ fn evaluate_answer_quality(
             )
         });
         return ("low".to_string(), advisory);
+    }
+
+    if matched_high_signal_phrase {
+        if max_coverage >= 0.8 && actionable_count >= 2 {
+            return ("high".to_string(), None);
+        }
+        return ("medium".to_string(), None);
     }
 
     // Generic coverage gate: if query concepts are not co-located in any retrieved source, treat as low confidence.
@@ -1497,6 +1511,64 @@ fn result_token_haystack(result: &SearchResultOutput) -> String {
         parts.push(content.as_str());
     }
     parts.join(" ")
+}
+
+fn extract_high_signal_phrases(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut in_backticks = false;
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch == '`' {
+            if in_backticks {
+                let phrase = current.trim().to_lowercase();
+                if phrase.len() >= 5 && seen.insert(phrase.clone()) {
+                    out.push(phrase);
+                }
+                current.clear();
+            }
+            in_backticks = !in_backticks;
+            continue;
+        }
+        if in_backticks {
+            current.push(ch);
+        }
+    }
+
+    for raw in text.split_whitespace() {
+        let trimmed = raw.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+                    | '`'
+            )
+        });
+        if trimmed.len() < 5 {
+            continue;
+        }
+        if trimmed.contains('.') || trimmed.contains('/') || trimmed.contains('_') {
+            let phrase = trimmed.to_lowercase();
+            if seen.insert(phrase.clone()) {
+                out.push(phrase);
+            }
+        }
+    }
+
+    out
+}
+
+fn result_matches_high_signal_phrase(
+    result: &SearchResultOutput,
+    high_signal_phrases: &[String],
+) -> bool {
+    if high_signal_phrases.is_empty() {
+        return false;
+    }
+    let haystack = result_token_haystack(result).to_lowercase();
+    high_signal_phrases
+        .iter()
+        .any(|phrase| haystack.contains(phrase))
 }
 
 fn extract_canonical_tokens(text: &str) -> Vec<String> {
@@ -1945,6 +2017,30 @@ mod tests {
         }
     }
 
+    fn result_with_content(content: &str) -> SearchResultOutput {
+        SearchResultOutput {
+            id: "r1".to_string(),
+            score: 0.9,
+            retrieval_score: 0.9,
+            rerank_score: None,
+            retrieval_rank: 1,
+            dense_rank: None,
+            bm25_rank: Some(1),
+            rrf_score: None,
+            rerank_rank: None,
+            version_bucket: Some("5.2.0".to_string()),
+            source_title: Some("D-Bus интерфейс ru.omp.deviceinfo.Features".to_string()),
+            source_url: None,
+            source_url_with_anchor: None,
+            section_anchor: None,
+            source_md: Some(
+                "5.2.0/software_development__reference__device_info__features.md".to_string(),
+            ),
+            heading_path: Some(vec!["D-Bus интерфейс ru.omp.deviceinfo.Features".to_string()]),
+            content: Some(content.to_string()),
+        }
+    }
+
     #[test]
     fn normalize_content_for_context_compacts_definition_list() {
         let src = "`application_id`\n: Unique app id\n\n`project_id`\n: Project id\n";
@@ -2019,6 +2115,31 @@ mod tests {
         assert!((scores[0].relevance_score - 0.91).abs() < 1e-6);
         assert_eq!(scores[1].index, 2);
         assert!((scores[1].relevance_score - 0.67).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extract_high_signal_phrases_keeps_dbus_identifiers() {
+        let phrases = extract_high_signal_phrases(
+            "Need `ru.omp.deviceinfo.Features` and /ru/omp/deviceinfo/Features plus org.instance_unique_device_id",
+        );
+        assert!(phrases.iter().any(|p| p == "ru.omp.deviceinfo.features"));
+        assert!(phrases
+            .iter()
+            .any(|p| p == "/ru/omp/deviceinfo/features"));
+        assert!(phrases
+            .iter()
+            .any(|p| p == "org.instance_unique_device_id"));
+    }
+
+    #[test]
+    fn exact_dbus_phrase_match_avoids_false_no_knowledge() {
+        let query = "Aurora device info serial SIM unique id D-Bus ru.omp.deviceinfo.Features org.instance_unique_device_id implementation";
+        let results = vec![result_with_content(
+            "Service ru.omp.deviceinfo object /ru/omp/deviceinfo/Features interface ru.omp.deviceinfo.Features",
+        )];
+        let (confidence, advisory) = evaluate_answer_quality(query, Some("5.2.0"), &results);
+        assert_eq!(confidence, "medium");
+        assert!(advisory.is_none());
     }
 
     #[test]
